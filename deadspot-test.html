@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Mousepad Deadspot Detector</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: #0f1115;
+      color: #e6edf3;
+      font-family: system-ui, -apple-system, sans-serif;
+      overflow: hidden;
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+    header {
+      background: #161b22;
+      border-bottom: 1px solid #30363d;
+      padding: 10px 18px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      z-index: 10;
+    }
+    .stats {
+      display: flex;
+      gap: 20px;
+      font-size: 14px;
+      font-variant-numeric: tabular-nums;
+    }
+    .stat span { color: #8b949e; margin-right: 4px; }
+    .stat strong { color: #58a6ff; }
+    .stat.warn strong { color: #f85149; }
+    .controls {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      font-size: 13px;
+    }
+    label { display: flex; align-items: center; gap: 6px; color: #c9d1d9; }
+    input[type="range"] { accent-color: #58a6ff; cursor: pointer; }
+    button {
+      background: #21262d;
+      color: #e6edf3;
+      border: 1px solid #363b42;
+      padding: 6px 12px;
+      border-radius: 6px;
+      cursor: pointer;
+      font-size: 13px;
+      font-weight: 500;
+    }
+    button:hover { background: #30363d; }
+    button.primary { background: #238636; border-color: #2ea043; }
+    button.primary:hover { background: #2ea043; }
+    #canvas-wrap {
+      position: relative;
+      flex: 1;
+      width: 100%;
+      cursor: crosshair;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+    .legend {
+      position: absolute;
+      bottom: 14px;
+      left: 16px;
+      background: rgba(22, 27, 34, 0.85);
+      border: 1px solid #30363d;
+      padding: 8px 12px;
+      border-radius: 6px;
+      font-size: 12px;
+      color: #8b949e;
+      pointer-events: none;
+      display: flex;
+      gap: 16px;
+    }
+    .dot {
+      display: inline-block;
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      margin-right: 5px;
+      vertical-align: middle;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="stats">
+      <div class="stat"><span>Polling:</span><strong id="hz">0 Hz</strong></div>
+      <div class="stat"><span>Samples:</span><strong id="samples">0</strong></div>
+      <div class="stat warn"><span>Detected Gaps/Skips:</span><strong id="gaps">0</strong></div>
+    </div>
+    <div class="controls">
+      <label>
+        Skip Threshold: <strong id="thresh-val">35px</strong>
+        <input type="range" id="threshold" min="10" max="120" value="35" />
+      </label>
+      <label>
+        <input type="checkbox" id="only-drag" /> Hold Left-Click to Draw
+      </label>
+      <button id="clear-btn">Clear Canvas (C)</button>
+      <button class="primary" id="fs-btn">Fullscreen (F11)</button>
+    </div>
+  </header>
+
+  <div id="canvas-wrap">
+    <canvas id="pad"></canvas>
+    <div class="legend">
+      <div><span class="dot" style="background:#3fb950;"></span>Normal Tracking</div>
+      <div><span class="dot" style="background:#f85149;"></span>Sensor Skip / Gap Jump</div>
+      <div><span class="dot" style="background:#58a6ff;"></span>Sample Point</div>
+    </div>
+  </div>
+
+  <script>
+    const canvas = document.getElementById('pad');
+    const ctx = canvas.getContext('2d');
+    const wrap = document.getElementById('canvas-wrap');
+
+    const hzEl = document.getElementById('hz');
+    const samplesEl = document.getElementById('samples');
+    const gapsEl = document.getElementById('gaps');
+    const threshInput = document.getElementById('threshold');
+    const threshVal = document.getElementById('thresh-val');
+    const onlyDrag = document.getElementById('only-drag');
+
+    let lastX = null, lastY = null, lastTime = 0;
+    let sampleCount = 0, gapCount = 0;
+    let eventTimestamps = [];
+    let isDrawing = false;
+
+    function resizeCanvas() {
+      const dpr = window.devicePixelRatio || 1;
+      const rect = wrap.getBoundingClientRect();
+      canvas.width = rect.width * dpr;
+      canvas.height = rect.height * dpr;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      drawGrid();
+    }
+
+    function drawGrid() {
+      const rect = wrap.getBoundingClientRect();
+      ctx.strokeStyle = '#1b2028';
+      ctx.lineWidth = 1;
+      const step = 60;
+      for (let x = 0; x < rect.width; x += step) {
+        ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, rect.height); ctx.stroke();
+      }
+      for (let y = 0; y < rect.height; y += step) {
+        ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(rect.width, y); ctx.stroke();
+      }
+    }
+
+    function clearAll() {
+      const rect = wrap.getBoundingClientRect();
+      ctx.clearRect(0, 0, rect.width, rect.height);
+      drawGrid();
+      lastX = null; lastY = null;
+      sampleCount = 0; gapCount = 0;
+      samplesEl.textContent = '0';
+      gapsEl.textContent = '0';
+    }
+
+    threshInput.addEventListener('input', () => {
+      threshVal.textContent = `${threshInput.value}px`;
+    });
+
+    document.getElementById('clear-btn').addEventListener('click', clearAll);
+
+    document.getElementById('fs-btn').addEventListener('click', () => {
+      if (!document.fullscreenElement) {
+        document.documentElement.requestFullscreen().catch(() => {});
+      } else {
+        document.exitFullscreen();
+      }
+    });
+
+    window.addEventListener('keydown', (e) => {
+      if (e.key.toLowerCase() === 'c') clearAll();
+    });
+
+    canvas.addEventListener('mousedown', (e) => {
+      if (e.button === 0) {
+        isDrawing = true;
+        lastX = e.offsetX;
+        lastY = e.offsetY;
+      }
+    });
+
+    window.addEventListener('mouseup', () => {
+      isDrawing = false;
+      if (onlyDrag.checked) { lastX = null; lastY = null; }
+    });
+
+    canvas.addEventListener('mouseleave', () => {
+      lastX = null; lastY = null;
+    });
+
+    canvas.addEventListener('pointermove', (e) => {
+      const now = performance.now();
+      eventTimestamps.push(now);
+      while (eventTimestamps.length > 0 && now - eventTimestamps[0] > 1000) {
+        eventTimestamps.shift();
+      }
+      hzEl.textContent = `${eventTimestamps.length} Hz`;
+
+      if (onlyDrag.checked && !isDrawing) return;
+
+      const events = e.getCoalescedEvents ? e.getCoalescedEvents() : [e];
+      const threshold = Number(threshInput.value);
+
+      for (const ev of events) {
+        const x = ev.offsetX;
+        const y = ev.offsetY;
+
+        if (lastX !== null && lastY !== null) {
+          const dist = Math.hypot(x - lastX, y - lastY);
+          const isSkip = dist > threshold && (now - lastTime) < 120;
+
+          ctx.beginPath();
+          ctx.moveTo(lastX, lastY);
+          ctx.lineTo(x, y);
+          ctx.strokeStyle = isSkip ? '#f85149' : '#3fb950';
+          ctx.lineWidth = isSkip ? 3 : 2;
+          ctx.stroke();
+
+          if (isSkip) {
+            gapCount++;
+            gapsEl.textContent = gapCount;
+            ctx.beginPath();
+            ctx.arc(x, y, 5, 0, Math.PI * 2);
+            ctx.fillStyle = 'rgba(248, 81, 73, 0.45)';
+            ctx.fill();
+          }
+        }
+
+        ctx.fillStyle = '#58a6ff';
+        ctx.fillRect(x - 1, y - 1, 2, 2);
+
+        lastX = x;
+        lastY = y;
+        lastTime = now;
+        sampleCount++;
+      }
+      samplesEl.textContent = sampleCount;
+    });
+
+    window.addEventListener('resize', resizeCanvas);
+    resizeCanvas();
+  </script>
+</body>
+</html>
